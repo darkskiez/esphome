@@ -2,35 +2,15 @@
 
 #include <algorithm>
 
-#include "esphome/core/log.h"
+#include "esphome/core/hal.h"
 
 namespace esphome::epaper_spi {
 
-void EPaperUC8179Gray4::setup() {
-  EPaperUC8179::setup();
-  if (!this->is_failed())
-    this->init_sent_frame_(this->plane_length_());
-}
-
-void EPaperUC8179Gray4::fill(Color color) {
-  if (this->get_clipping().is_set()) {
-    // Falls back to the generic per-pixel implementation for the clipped rectangle.
-    EPaperBase::fill(color);
-    return;
-  }
-  const uint8_t level = color_to_gray4(color);
-  this->buffer_.fill((uint8_t) (level | (level << 2) | (level << 4) | (level << 6)));
-  this->mark_all_drawn_();
-}
-
-void HOT EPaperUC8179Gray4::draw_pixel_at(int x, int y, Color color) {
-  if (!this->rotate_coordinates_(x, y))
-    return;
-  const uint8_t level = color_to_gray4(color);
-  const size_t byte_position = (size_t) y * this->row_width_ + x / 4;
-  const uint8_t shift = (uint8_t) (6 - 2 * (x % 4));  // most significant pixel first
-  const uint8_t original = this->buffer_[byte_position];
-  this->buffer_[byte_position] = (uint8_t) ((original & ~(0x03 << shift)) | (level << shift));
+bool EPaperUC8179Gray4::reset() {
+  if (!EPaperUC8179::reset())
+    return false;
+  this->init_previous_frame_();
+  return true;
 }
 
 // Sent after power-on, like EPaperUC8179's refresh mode, since the waveform registers need it.
@@ -43,7 +23,7 @@ void EPaperUC8179Gray4::set_gray4_mode_(bool partial) {
   // LUTs from the registers the init sequence loaded; the polarity and border setting go with them
   this->cmd_data(CMD_PSR, {0x3F});
   this->cmd_data(CMD_CDI, {0xA9, 0x07});
-  this->set_partial_window_(0, this->width_ - 1, 0, this->height_ - 1);
+  this->set_partial_window(0, this->width_ - 1, 0, this->height_ - 1);
 }
 
 // White is 0 on the wire, as in Waveshare's EPD_7in5_V2 4-gray sample and the mono driver, so every plane
@@ -51,8 +31,8 @@ void EPaperUC8179Gray4::set_gray4_mode_(bool partial) {
 // on the panel on a partial one. sent_ keeps the high bits of each frame sent, for the next partial update.
 bool HOT EPaperUC8179Gray4::transfer_data() {
   const uint32_t start_time = millis();
-  const bool partial = this->is_partial_push_();
-  const size_t plane_length = this->plane_length_();
+  const bool partial = this->is_partial_refresh_();
+  const size_t plane_length = this->sent_frame_length();
   if (this->current_data_index_ == 0)
     this->set_gray4_mode_(partial);
 

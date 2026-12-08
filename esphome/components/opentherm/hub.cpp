@@ -133,6 +133,12 @@ void OpenthermHub::process_response(OpenthermData &data) {
            this->opentherm_->message_id_to_str((MessageId) data.id));
   this->opentherm_->debug_data(data);
 
+  // UNKNOWN_DATAID and DATA_INVALID replies carry no reading
+  if (data.type == MessageType::UNKNOWN_DATAID || data.type == MessageType::DATA_INVALID) {
+    ESP_LOGD(TAG, "Response has no data, not publishing");
+    return;
+  }
+
   switch (data.id) {
     OPENTHERM_SENSOR_MESSAGE_HANDLERS(OPENTHERM_MESSAGE_RESPONSE_MESSAGE, OPENTHERM_MESSAGE_RESPONSE_ENTITY, ,
                                       OPENTHERM_MESSAGE_RESPONSE_POSTSCRIPT, )
@@ -370,7 +376,7 @@ void OpenthermHub::stop_opentherm_() {
 void OpenthermHub::handle_protocol_error_() {
   OpenThermError error;
   this->opentherm_->get_protocol_error(error);
-  ESP_LOGW(TAG, "Protocol error occured while receiving response: %s",
+  ESP_LOGW(TAG, "Protocol error occurred while receiving response: %s",
            this->opentherm_->protocol_error_to_str(error.error_type));
   this->opentherm_->debug_error(error);
   this->stop_opentherm_();
