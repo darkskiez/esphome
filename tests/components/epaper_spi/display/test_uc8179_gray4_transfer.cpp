@@ -41,6 +41,7 @@ class TestableUC8179Gray4 : public EPaperUC8179Gray4 {
   uint16_t next_delay() const { return this->next_delay_; }
 
   using EPaperUC8179Gray4::deep_sleep;
+  using EPaperUC8179Gray4::initialise;
   using EPaperUC8179Gray4::power_off;
   using EPaperUC8179Gray4::reset;
   using EPaperUC8179Gray4::transfer_data;
@@ -90,11 +91,11 @@ TEST(EPaperUC8179Gray4, FullPushSendsWaveformAndInvertedPlanes) {
   EXPECT_EQ(bus.data[0x13], (Bytes{0xCC})) << "DTM2 did not receive inverted high bits";
 }
 
-/// With partial updates enabled, a full update records the high bits for the next partial update.
-/// A partial update then selects the panel's OTP partial waveform (0x50 = 0xA9/0x07, 0xE5 = 0x6E,
-/// partial window), sending non-inverted previous high bits to DTM1 and new high bits to DTM2
-/// (1 = white), and updates the stored frame.
-TEST(EPaperUC8179Gray4, PartialPushSendsPreviousAndNewHighBitsWithOtpPartialWaveform) {
+/// With partial updates enabled, a full update records the shown levels for the next partial update.
+/// A partial update configures ±15 V / register LUT / 100 Hz PLL in initialise(), then loads the
+/// 42-byte register LUTs (0x20-0x24) with 0x50 = 0xA9/0x07 and partial window, sending non-inverted
+/// previous bits to DTM1 and new bits to DTM2 (1 = white), and updates the stored frame.
+TEST(EPaperUC8179Gray4, PartialPushSendsPreviousAndNewHighBitsWithRegisterPartialLut) {
   TestableUC8179Gray4 display(8, 2);
   RecordingDelegate bus(&display.dc);
   display.install(&bus, 5);
@@ -111,12 +112,23 @@ TEST(EPaperUC8179Gray4, PartialPushSendsPreviousAndNewHighBitsWithOtpPartialWave
   // Change left half of row 1 to light (level 2) -> high bits 0xF0
   draw_row(display, 1, {2, 2, 2, 2, 1, 1, 1, 1});
   display.set_partial(true);
+  ASSERT_TRUE(display.initialise(true));
+  EXPECT_EQ(bus.data[0x01], (Bytes{0x07, 0x07, 0x3F, 0x3F}));
+  EXPECT_EQ(bus.data[0x00], (Bytes{0x3F}));
+  EXPECT_EQ(bus.data[0x30], (Bytes{0x0B}));
+  EXPECT_EQ(count(bus.commands, 0x04), 1u);
+  EXPECT_EQ(display.next_delay(), 20u);
+  bus.clear();
+
   display.run_push();
 
   EXPECT_EQ(count(bus.commands, 0x06), 0u) << "partial update sent 4-gray booster setting";
+  EXPECT_EQ(count(bus.commands, 0xE5), 0u) << "partial update used OTP temperature register";
   EXPECT_EQ(bus.data[0x50], (Bytes{0xA9, 0x07}));
-  EXPECT_EQ(bus.data[0xE0], (Bytes{0x02}));
-  EXPECT_EQ(bus.data[0xE5], (Bytes{0x6E}));
+  for (uint8_t cmd = 0x20; cmd <= 0x24; cmd++)
+    EXPECT_EQ(bus.data[cmd].size(), 42u);
+  EXPECT_EQ(bus.data[0x22][0], 0x80u);
+  EXPECT_EQ(bus.data[0x23][0], 0x40u);
   EXPECT_EQ(count(bus.commands, 0x91), 1u);
   EXPECT_EQ(bus.data[0x90], (Bytes{0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x01, 0x01}));
   EXPECT_EQ(bus.data[0x10], (Bytes{0x33, 0x00})) << "DTM1 did not receive previous high bits";
@@ -127,6 +139,22 @@ TEST(EPaperUC8179Gray4, PartialPushSendsPreviousAndNewHighBitsWithOtpPartialWave
   display.run_push();
   EXPECT_EQ(bus.data[0x10], (Bytes{0x33, 0xF0})) << "sent_ was not updated by the previous partial";
   EXPECT_EQ(bus.data[0x13], (Bytes{0x33, 0xF0}));
+}
+
+/// Fast full-screen 8-bit grayscale blit matches per-pixel drawing.
+TEST(EPaperUC8179Gray4, BlitGray8MatchesDrawPixelAt) {
+  TestableUC8179Gray4 display(8, 1);
+  RecordingDelegate bus(&display.dc);
+  display.install(&bus, 1);
+
+  const uint8_t pixels[8] = {0, 85, 170, 255, 42, 43, 128, 213};
+  ASSERT_TRUE(display.blit_gray8(pixels, 8, 1));
+  display.set_partial(false);
+  display.run_push();
+
+  // Levels 0,1,2,3,0,1,2,3 -> inverted DTM1 = 0xAA, DTM2 = 0xCC
+  EXPECT_EQ(bus.data[0x10], (Bytes{0xAA}));
+  EXPECT_EQ(bus.data[0x13], (Bytes{0xCC}));
 }
 
 /// Changing a gray pixel to black or white on the same side of 50% (light-gray -> white, or

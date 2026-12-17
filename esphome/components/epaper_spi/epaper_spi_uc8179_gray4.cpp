@@ -16,14 +16,50 @@ bool EPaperUC8179Gray4::reset() {
   return true;
 }
 
+bool EPaperUC8179Gray4::initialise(bool partial) {
+  if (!this->is_partial_refresh_())
+    return EPaperUC8179::initialise(partial);
+  // Partial B/W preview: configure ±15 V drive, register LUT, and 100 Hz PLL before power-on
+  static constexpr uint8_t CMD_PSR = 0x00;
+  static constexpr uint8_t CMD_PWR = 0x01;
+  static constexpr uint8_t CMD_PLL = 0x30;
+  EPaperBase::initialise(partial);
+  this->cmd_data(CMD_PWR, {0x07, 0x07, 0x3F, 0x3F});  // ±20 V gate, ±15 V source for punchy B/W
+  this->cmd_data(CMD_PSR, {0x3F});                    // LUT from register, B/W mode
+  this->cmd_data(CMD_PLL, {0x0B});                    // 100 Hz frame rate (10 ms/frame)
+  this->command(CMD_POWER_ON);
+  this->next_delay_ = 20;
+  return true;
+}
+
 // Sent after power-on, like EPaperUC8179's refresh mode, since the forced-temperature
 // waveform registers follow power-on.
 void EPaperUC8179Gray4::set_gray4_mode_(bool partial) {
   if (partial) {
-    // Panel's OTP black-and-white partial waveform with flipped data polarity (1 = white)
+    // Direct 1-phase B/W partial LUT (30 frames @ 100 Hz = ~300 ms waveform):
+    // drives changed pixels straight to black/white without an opposing pre-pulse,
+    // leaving unchanged pixels (WW/KK) undriven.
+    static constexpr uint8_t CMD_LUT_VCOM = 0x20;
+    static constexpr size_t LUT_SIZE = 42;
+    static constexpr uint8_t DRIVE_FRAMES = 28;
+    static constexpr uint8_t SETTLE_FRAMES = 2;
+    static constexpr uint8_t LUT_LEVELS[5] = {
+        0x00,  // 0x20 VCOM: VCOM_DC throughout
+        0x00,  // 0x21 WW:   undriven
+        0x80,  // 0x22 KW:   10 00 00 00 (VDL -15 V -> white)
+        0x40,  // 0x23 WK:   01 00 00 00 (VDH +15 V -> black)
+        0x00,  // 0x24 KK:   undriven
+    };
+
     this->cmd_data(CMD_CDI, {0xA9, 0x07});
-    this->cmd_data(CMD_CCSET, {0x02});
-    this->cmd_data(CMD_TSSET, {0x6E});
+    uint8_t lut[LUT_SIZE]{};
+    lut[1] = DRIVE_FRAMES;
+    lut[2] = SETTLE_FRAMES;
+    lut[5] = 1;
+    for (uint8_t i = 0; i < 5; i++) {
+      lut[0] = LUT_LEVELS[i];
+      this->cmd_data(static_cast<uint8_t>(CMD_LUT_VCOM + i), lut, LUT_SIZE);
+    }
     this->set_partial_window(0, this->width_ - 1, 0, this->height_ - 1);
     return;
   }
@@ -58,34 +94,32 @@ struct MonoPlanes {
   uint8_t new_bits;
 };
 
-// Compute one byte of DTM1 (old) and DTM2 (new) for a B/W partial update from 8 pixels' 2-bit
-// shown and wanted levels (1 = white, 0 = black). A pixel that is unchanged, or already shows the
-// solid black/white its new level rounds to, gets identical bits in both planes so it is left
-// undriven (preserving unchanged grays). Any other pixel — including light-gray -> white and
-// dark-gray -> black — is driven from the opposite color to its new B/W target, and shown is
-// updated to that target.
+// Branchless bit-parallel computation of 4 pixels (one 2-bpp byte) for a B/W partial update.
+// A pixel that is unchanged, or already shows the solid black/white its new level rounds to,
+// gets identical bits in both planes so it is left undriven (preserving unchanged grays). Any
+// other pixel — including light-gray -> white and dark-gray -> black — is driven from the
+// opposite color to its new B/W target, and shown is updated to that target.
 inline MonoPlanes mono_planes(uint8_t shown[2], const uint8_t wanted[2]) {
-  MonoPlanes planes{};
-  for (uint8_t half = 0; half < 2; half++) {
-    for (uint8_t shift = 6;; shift -= 2) {
-      const uint8_t have = (shown[half] >> shift) & 0x03;
-      const uint8_t want = (wanted[half] >> shift) & 0x03;
-      const bool white = want >= 2;
-      const uint8_t target = white ? 3 : 0;
-      if (have == want || have == target) {
-        const uint8_t bit = have >> 1;
-        planes.old_bits = (uint8_t) ((planes.old_bits << 1) | bit);
-        planes.new_bits = (uint8_t) ((planes.new_bits << 1) | bit);
-      } else {
-        planes.old_bits = (uint8_t) ((planes.old_bits << 1) | !white);
-        planes.new_bits = (uint8_t) ((planes.new_bits << 1) | white);
-        shown[half] = (uint8_t) ((shown[half] & ~(0x03 << shift)) | (target << shift));
-      }
-      if (shift == 0)
-        break;
-    }
-  }
-  return planes;
+  auto half = [](uint8_t &h, uint8_t w) -> MonoPlanes {
+    const uint8_t h_hi = h & 0xAA;
+    const uint8_t w_hi = w & 0xAA;
+    const uint8_t t = static_cast<uint8_t>(w_hi | (w_hi >> 1));
+    const uint8_t diff_hw = static_cast<uint8_t>(h ^ w);
+    const uint8_t neq_hw = static_cast<uint8_t>((diff_hw | (diff_hw >> 1)) & 0x55);
+    const uint8_t diff_ht = static_cast<uint8_t>(h ^ t);
+    const uint8_t neq_ht = static_cast<uint8_t>((diff_ht | (diff_ht >> 1)) & 0x55);
+    const uint8_t drive = static_cast<uint8_t>(neq_hw & neq_ht);
+    const uint8_t drive_hi = static_cast<uint8_t>(drive << 1);
+    const uint8_t drive_mask = static_cast<uint8_t>(drive | drive_hi);
+    h = static_cast<uint8_t>((h & ~drive_mask) | (t & drive_mask));
+    const uint8_t old_hi = static_cast<uint8_t>((h_hi & ~drive_hi) | ((~w_hi & 0xAA) & drive_hi));
+    const uint8_t new_hi = static_cast<uint8_t>((h_hi & ~drive_hi) | (w_hi & drive_hi));
+    return {HIGH_BIT_NIBBLE[old_hi], HIGH_BIT_NIBBLE[new_hi]};
+  };
+  const MonoPlanes hi = half(shown[0], wanted[0]);
+  const MonoPlanes lo = half(shown[1], wanted[1]);
+  return {static_cast<uint8_t>((hi.old_bits << 4) | lo.old_bits),
+          static_cast<uint8_t>((hi.new_bits << 4) | lo.new_bits)};
 }
 
 }  // namespace

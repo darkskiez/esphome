@@ -36,8 +36,9 @@ enum class BwrColor : uint8_t {
  * @return      Gray level: 0 = black, 3 = white
  */
 constexpr uint8_t color_to_gray4(Color color) {
-  // The levels are luma 0, 85, 170 and 255: take the nearest
-  return (uint8_t) ((rec601_luma(color) * 3u + 127u) / 255u);
+  // The levels are luma 0, 85, 170 and 255: take the nearest (exact equivalent of (luma * 3 + 127) / 255)
+  const uint8_t luma = rec601_luma(color);
+  return luma < 128 ? (luma < 43 ? 0 : 1) : (luma < 213 ? 2 : 3);
 }
 
 /** Map RGB color to discrete BWYR hex 4 color key
