@@ -218,8 +218,8 @@ TEST(EPaperUC8179Gray4, PowerOffAndDeepSleepMatchWaveshareSleep) {
 /// A chunked push that yields mid-transfer resumes cleanly across both planes, and a full update
 /// requested mid-partial waits for the next update.
 TEST(EPaperUC8179Gray4, YieldingPartialTransferResumesAndIgnoresMidTransferFullRequest) {
-  // 160 bytes per plane -> 2 chunks (128 + 32) per plane, 4 writes total
-  TestableUC8179Gray4 display(8, 160);
+  // 1200 bytes per plane -> 2 chunks (1024 + 176) per plane, 4 writes total
+  TestableUC8179Gray4 display(8, 1200);
   RecordingDelegate bus(&display.dc, 6);
   display.install(&bus, 5);
 
@@ -238,8 +238,8 @@ TEST(EPaperUC8179Gray4, YieldingPartialTransferResumesAndIgnoresMidTransferFullR
 
   EXPECT_GT(calls, 1) << "transfer never yielded";
   EXPECT_EQ(count(bus.commands, 0x91), 1u);
-  EXPECT_EQ(bus.data[0x10], Bytes(160, 0xFF)) << "DTM1 did not carry previous white frame (1 = white)";
-  EXPECT_EQ(bus.data[0x13], Bytes(160, 0x00)) << "DTM2 did not carry new black frame (0 = black)";
+  EXPECT_EQ(bus.data[0x10], Bytes(1200, 0xFF)) << "DTM1 did not carry previous white frame (1 = white)";
+  EXPECT_EQ(bus.data[0x13], Bytes(1200, 0x00)) << "DTM2 did not carry new black frame (0 = black)";
 }
 
 }  // namespace esphome::epaper_spi::testing

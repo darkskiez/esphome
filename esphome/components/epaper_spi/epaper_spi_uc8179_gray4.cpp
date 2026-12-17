@@ -1,6 +1,7 @@
 #include "epaper_spi_uc8179_gray4.h"
 
 #include <algorithm>
+#include <array>
 
 #include "esphome/core/hal.h"
 
@@ -33,6 +34,25 @@ void EPaperUC8179Gray4::set_gray4_mode_(bool partial) {
 
 namespace {
 
+// Larger SPI chunks cut per-transaction DMA/RTOS overhead across the two 48 KB planes
+static constexpr size_t GRAY4_TRANSFER_CHUNK = 1024;
+
+constexpr std::array<uint8_t, 256> make_plane_nibble_table(bool high_bit) {
+  std::array<uint8_t, 256> table{};
+  for (int b = 0; b < 256; b++) {
+    uint8_t out = 0;
+    for (int shift = 6; shift >= 0; shift -= 2) {
+      const uint8_t level = (b >> shift) & 0x03;
+      out = (uint8_t) ((out << 1) | (high_bit ? (level >> 1) : (level & 1)));
+    }
+    table[b] = out;
+  }
+  return table;
+}
+
+constexpr auto HIGH_BIT_NIBBLE = make_plane_nibble_table(true);
+constexpr auto LOW_BIT_NIBBLE = make_plane_nibble_table(false);
+
 struct MonoPlanes {
   uint8_t old_bits;
   uint8_t new_bits;
@@ -44,7 +64,7 @@ struct MonoPlanes {
 // undriven (preserving unchanged grays). Any other pixel — including light-gray -> white and
 // dark-gray -> black — is driven from the opposite color to its new B/W target, and shown is
 // updated to that target.
-MonoPlanes mono_planes(uint8_t shown[2], const uint8_t wanted[2]) {
+inline MonoPlanes mono_planes(uint8_t shown[2], const uint8_t wanted[2]) {
   MonoPlanes planes{};
   for (uint8_t half = 0; half < 2; half++) {
     for (uint8_t shift = 6;; shift -= 2) {
@@ -81,8 +101,7 @@ bool HOT EPaperUC8179Gray4::transfer_data() {
   if (this->current_data_index_ == 0)
     this->set_gray4_mode_(partial);
 
-  uint8_t bytes_to_send[MAX_TRANSFER_SIZE];
-  uint8_t shown_levels[2 * MAX_TRANSFER_SIZE];
+  uint8_t bytes_to_send[GRAY4_TRANSFER_CHUNK];
   while (this->current_data_index_ != 2 * plane_length) {
     const bool first_plane = this->current_data_index_ < plane_length;
     const size_t plane_start = first_plane ? 0 : plane_length;
@@ -91,40 +110,68 @@ bool HOT EPaperUC8179Gray4::transfer_data() {
     this->start_data_();
     while (this->current_data_index_ != plane_start + plane_length) {
       const size_t index = this->current_data_index_ - plane_start;
-      const size_t length = std::min(MAX_TRANSFER_SIZE, plane_length - index);
+      const size_t remaining = plane_length - index;
       const size_t src_start = 2 * index;
+
+      size_t buf_span_len = 0;
+      const uint8_t *buf_ptr = this->buffer_.get_span(src_start, buf_span_len);
+      size_t max_pairs = buf_span_len / 2;
+
+      uint8_t *sent_ptr = nullptr;
       if (partial) {
-        for (size_t i = 0; i != length; i++) {
-          const size_t src = src_start + 2 * i;
-          uint8_t shown[2] = {this->sent_[src], this->sent_[src + 1]};
-          const uint8_t wanted[2] = {this->buffer_[src], this->buffer_[src + 1]};
+        size_t sent_span_len = 0;
+        sent_ptr = this->sent_.get_span(src_start, sent_span_len);
+        max_pairs = std::min(max_pairs, sent_span_len / 2);
+      }
+
+      size_t length = std::min({GRAY4_TRANSFER_CHUNK, remaining, max_pairs});
+      if (length == 0) {
+        // Rare SplitBuffer sub-buffer boundary splitting a 2-byte pair
+        length = 1;
+        if (partial) {
+          uint8_t shown[2] = {this->sent_[src_start], this->sent_[src_start + 1]};
+          const uint8_t wanted[2] = {this->buffer_[src_start], this->buffer_[src_start + 1]};
           if (shown[0] == wanted[0] && shown[1] == wanted[1]) {
-            bytes_to_send[i] = gray4_plane_byte(shown[0], shown[1], true);
+            bytes_to_send[0] = (uint8_t) ((HIGH_BIT_NIBBLE[shown[0]] << 4) | HIGH_BIT_NIBBLE[shown[1]]);
+          } else {
+            const MonoPlanes planes = mono_planes(shown, wanted);
+            bytes_to_send[0] = first_plane ? planes.old_bits : planes.new_bits;
+          }
+          if (!first_plane)
+            this->record_sent_(src_start, shown, 2);
+        } else {
+          const auto &table = first_plane ? LOW_BIT_NIBBLE : HIGH_BIT_NIBBLE;
+          const uint8_t pair[2] = {this->buffer_[src_start], this->buffer_[src_start + 1]};
+          bytes_to_send[0] = (uint8_t) ~((table[pair[0]] << 4) | table[pair[1]]);
+          if (!first_plane)
+            this->record_sent_(src_start, pair, 2);
+        }
+      } else if (partial) {
+        for (size_t i = 0; i != length; i++) {
+          const size_t off = 2 * i;
+          uint8_t shown[2] = {sent_ptr[off], sent_ptr[off + 1]};
+          const uint8_t wanted[2] = {buf_ptr[off], buf_ptr[off + 1]};
+          if (shown[0] == wanted[0] && shown[1] == wanted[1]) {
+            bytes_to_send[i] = (uint8_t) ((HIGH_BIT_NIBBLE[shown[0]] << 4) | HIGH_BIT_NIBBLE[shown[1]]);
           } else {
             const MonoPlanes planes = mono_planes(shown, wanted);
             bytes_to_send[i] = first_plane ? planes.old_bits : planes.new_bits;
-          }
-          if (!first_plane) {
-            shown_levels[2 * i] = shown[0];
-            shown_levels[2 * i + 1] = shown[1];
+            if (!first_plane) {
+              sent_ptr[off] = shown[0];
+              sent_ptr[off + 1] = shown[1];
+            }
           }
         }
         if (!first_plane)
-          this->record_sent_(src_start, shown_levels, 2 * length);
+          this->sent_count_ += 2 * length;
       } else {
-        const bool high_bit = !first_plane;
+        const auto &table = first_plane ? LOW_BIT_NIBBLE : HIGH_BIT_NIBBLE;
         for (size_t i = 0; i != length; i++) {
-          const size_t src = src_start + 2 * i;
-          const uint8_t first = this->buffer_[src];
-          const uint8_t second = this->buffer_[src + 1];
-          bytes_to_send[i] = (uint8_t) ~gray4_plane_byte(first, second, high_bit);
-          if (high_bit) {
-            shown_levels[2 * i] = first;
-            shown_levels[2 * i + 1] = second;
-          }
+          const size_t off = 2 * i;
+          bytes_to_send[i] = (uint8_t) ~((table[buf_ptr[off]] << 4) | table[buf_ptr[off + 1]]);
         }
-        if (high_bit)
-          this->record_sent_(src_start, shown_levels, 2 * length);
+        if (!first_plane)
+          this->record_sent_(src_start, buf_ptr, 2 * length);
       }
       this->write_array(bytes_to_send, length);
       this->current_data_index_ += length;
